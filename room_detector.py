@@ -20,6 +20,7 @@ OCR fails or is unavailable, the heuristic result is used as-is.
 
 import numpy as np
 from scipy import ndimage
+from PIL import Image
 
 from environment import FREE
 
@@ -170,126 +171,177 @@ def classify_room(room: dict, grid_shape: tuple) -> str:
     return "General Sensor"
 
 
-def classify_local_area(grid: np.ndarray, row: int, col: int, window: int = None) -> str:
+def estimate_local_room_size(grid: np.ndarray, row: int, col: int, max_radius: int = 12) -> dict:
     """
-    Classify a sensor's surrounding LOCAL area, instead of relying on the
-    full connected-component room it happens to fall inside.
+    Estimate the size of the room/space immediately around a sensor by
+    flood-filling outward from its position, capped at a maximum radius.
 
-    Why this exists: hand-drawn floor plans often have open doorways that
-    merge many physically distinct rooms into one giant connected
-    free-space blob (e.g. "the whole house is technically one connected
-    region because every door is open"). Using that blob's total area to
-    classify every sensor inside it (as classify_room() does) makes almost
-    everything look like a huge open area -> Motion Camera, which is wrong.
+    Why this approach: detect_rooms()'s full connected-component area is
+    unreliable for classification, because a single open doorway connects
+    an entire floor plan into one giant free-space blob — true on BOTH
+    hand-drawn sketches AND clean CAD-style plans (open floor plans
+    connect every room to the hallway). A fixed small "look at 4
+    directions" window (the previous approach) is also unreliable: it
+    measures wall PROXIMITY, not actual enclosed AREA, so it can't tell
+    a small bathroom from a sensor placed near a corner of a huge living
+    room — both have "a wall nearby in 2-3 directions" within a tiny window.
 
-    Instead, this function looks only at a small square window centered on
-    the sensor's actual (row, col) and measures how enclosed/open that
-    LOCAL neighborhood is:
-        - free-cell density in the window (how much open space immediately
-          surrounds the sensor)
-        - how close the nearest walls are in each of the 4 directions
-          (tight rooms have walls close by on multiple sides)
+    Flood-fill bounded by max_radius solves both problems: it directly
+    measures how much open floor area is reachable from the sensor's
+    position within a fixed travel distance, which correlates with
+    actual room size regardless of whether walls are hand-drawn jagged
+    lines or perfectly straight CAD lines, and regardless of where
+    exactly within the room the sensor sits.
 
     Args:
         grid: 2D numpy array (FREE/OBSTACLE)
         row, col: sensor position
-        window: half-width of the local window in grid cells (the window
-                 actually inspected is (2*window+1) x (2*window+1)). If
-                 None (default), the window scales with the grid's
-                 smaller dimension (about 13% of it, minimum 3). This
-                 matters because a fixed window size (e.g. 4 cells) is
-                 appropriately small on a fine-resolution grid (60 rows)
-                 but becomes oversized relative to room dimensions on a
-                 coarse grid (20 rows) — on a coarse grid a fixed window
-                 of 4 can span almost an entire small room, making nearly
-                 every sensor look "tightly enclosed" regardless of the
-                 room's actual shape. Scaling the window with grid size
-                 keeps the classification behavior consistent across
-                 different Grid Width/Height slider settings.
+        max_radius: maximum flood-fill distance (Manhattan steps) to
+                     explore. Caps the cost and naturally limits a small
+                     room's flood-fill from "leaking" too far down a
+                     connected hallway into the next room.
+
+    Returns:
+        {
+            "reachable_area": int, number of free cells reached,
+            "bbox_width": int, width of the reached area's bounding box,
+            "bbox_height": int, height of the reached area's bounding box,
+        }
+    """
+    height, width = grid.shape
+    if grid[row, col] != FREE:
+        return {"reachable_area": 0, "bbox_width": 0, "bbox_height": 0}
+
+    visited = {(row, col)}
+    frontier = [(row, col)]
+    depth = 0
+
+    while frontier and depth < max_radius:
+        next_frontier = []
+        for r, c in frontier:
+            for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                rr, cc = r + dr, c + dc
+                if (0 <= rr < height and 0 <= cc < width
+                        and grid[rr, cc] == FREE and (rr, cc) not in visited):
+                    visited.add((rr, cc))
+                    next_frontier.append((rr, cc))
+        frontier = next_frontier
+        depth += 1
+
+    rows = [p[0] for p in visited]
+    cols = [p[1] for p in visited]
+    return {
+        "reachable_area": len(visited),
+        "bbox_width": max(cols) - min(cols) + 1,
+        "bbox_height": max(rows) - min(rows) + 1,
+    }
+
+
+def classify_local_area(grid: np.ndarray, row: int, col: int, max_radius: int = None) -> str:
+    """
+    Classify a sensor's surrounding space using a flood-fill bounded area
+    estimate, instead of relying on the full connected-component room it
+    happens to fall inside (classify_room) or fixed-direction wall
+    proximity (the previous approach this replaces).
+
+    A bounded flood-fill from the sensor's position gives a robust local
+    "how big is the space right here" measurement that works consistently
+    whether the floor plan is a hand-drawn sketch with jagged walls and
+    small gaps, or a clean CAD-style plan with perfectly straight walls
+    and wide open doorways — both styles can connect every room into one
+    giant region globally, but the bounded flood-fill still distinguishes
+    a small bathroom from a large living room based on how much area is
+    reachable within a fixed travel distance.
+
+    Args:
+        grid: 2D numpy array (FREE/OBSTACLE)
+        row, col: sensor position
+        max_radius: flood-fill travel cap in grid cells. If None
+                     (default), scales with the grid's smaller dimension
+                     (about 18% of it, minimum 6), so the same relative
+                     "local area" is measured regardless of the chosen
+                     Grid Width/Height resolution.
 
     Returns:
         sensor_type name (key into SENSOR_TYPES)
     """
     height, width = grid.shape
-    if window is None:
-        window = max(3, round(min(height, width) * 0.13))
+    if max_radius is None:
+        max_radius = max(6, round(min(height, width) * 0.18))
 
-    r0 = max(0, row - window)
-    r1 = min(height, row + window + 1)
-    c0 = max(0, col - window)
-    c1 = min(width, col + window + 1)
+    info = estimate_local_room_size(grid, row, col, max_radius=max_radius)
+    area = info["reachable_area"]
+    bbox_w = info["bbox_width"]
+    bbox_h = info["bbox_height"]
+    aspect = bbox_w / bbox_h if bbox_h > 0 else 1.0
 
-    local = grid[r0:r1, c0:c1]
-    free_ratio = float(np.mean(local == FREE))
+    # Full coverage of the flood-fill budget in BOTH directions means the
+    # open space extends past what we measured — genuinely large/open area.
+    max_cells_possible = (2 * max_radius + 1) ** 2
+    is_wide_open = area >= max_cells_possible * 0.55
 
-    # Distance to nearest wall in each of the 4 cardinal directions,
-    # capped at `window` (i.e. "no wall found within range" = fully open
-    # in that direction, at least as far as we can see).
-    def distance_to_wall(dr, dc):
-        for step in range(1, window + 1):
-            rr, cc = row + dr * step, col + dc * step
-            if not (0 <= rr < height and 0 <= cc < width):
-                return step  # treat grid edge as a wall
-            if grid[rr, cc] != FREE:
-                return step
-        return window
-
-    up = distance_to_wall(-1, 0)
-    down = distance_to_wall(1, 0)
-    left = distance_to_wall(0, -1)
-    right = distance_to_wall(0, 1)
-    distances = [up, down, left, right]
-
-    min_wall_distance = min(distances)
-    num_close_walls = sum(1 for d in distances if d <= 2)  # walls within 2 cells
+    is_squareish = 0.65 <= aspect <= 1.5
+    is_small = area <= (max_radius ** 2) * 0.9
     touches_edge = (row <= 2 or col <= 2 or row >= height - 3 or col >= width - 3)
 
-    # Tightly enclosed: walls close on at least 3 of the 4 sides -> a
-    # genuinely small/narrow room (bathroom, closet, hallway nook).
-    # Requiring 3 (not 2) close walls matters on coarser grids: with a
-    # small window, having a wall within 2 cells on 2 sides is common
-    # almost everywhere in a house with many small rooms, so 2 alone
-    # isn't a distinctive "tight space" signal — 3+ sides constrained is.
-    if min_wall_distance <= 2 and num_close_walls >= 3:
-        spread = max(distances) - min(distances)
-        if spread <= 1:
-            return "Humidity Sensor"   # boxed in evenly -> small squarish room
-        return "Smoke/Heat Sensor"     # boxed in unevenly -> narrow utility space
-
-    # Near the building boundary with at least moderate openness -> entry/porch
-    if touches_edge and free_ratio > 0.75:
-        return "Door/Entry Sensor"
-
-    # Wide open on every side (no wall found within the whole window) ->
-    # genuinely large hall / living area
-    if min_wall_distance >= window and free_ratio >= 0.9:
+    if is_wide_open:
         return "Motion Camera"
-
-    # Everything in between -> general living/bedroom-style room
+    if touches_edge and not is_small:
+        return "Door/Entry Sensor"
+    if is_small and is_squareish:
+        return "Humidity Sensor"
+    if is_small and not is_squareish:
+        return "Smoke/Heat Sensor"
     return "Temperature Sensor"
 
 
-def try_ocr_label(image, room: dict, crop_box: tuple, grid_shape: tuple, confidence_threshold: int = 60):
+def try_ocr_label(image, bbox: tuple, crop_box: tuple, grid_shape: tuple, confidence_threshold: int = 40):
     """
     Best-effort OCR attempt: crop the region of the ORIGINAL image
-    corresponding to this room and try to read a text label from it.
+    corresponding to the given grid bounding box and try to read a text
+    label from it.
 
     This is intentionally a "bonus" signal, not a dependency: hand-drawn
     floor plans rarely have clean, OCR-readable text, so failures are
-    expected and silently ignored (returns None).
+    expected and silently ignored (returns None). Even on cleaner,
+    printed floor plans, small labels are often only a few pixels tall
+    in the original image — far below what OCR engines are tuned for.
+    Upscaling the crop (3x) before running OCR consistently improved
+    recognition in testing. A color-isolation preprocessing step (masking
+    pixels by red/dark channels before OCR) was also tried, but testing
+    showed it actively hurt accuracy here: thin colored text crossing a
+    light background grid gets fragmented at every grid-line intersection
+    once isolated, breaking character shapes that Tesseract reads fine
+    directly from the grayscale image. Simple grayscale + upscale won
+    clearly in side-by-side testing, so that's what's used.
 
     Args:
         image: PIL Image (original uploaded floor plan)
-        room: room dict from detect_rooms()
+        bbox: (r0, c0, r1, c1) bounding box IN GRID COORDINATES to read
+               text from. Deliberately a plain bounding box rather than a
+               room_detector room dict: detect_rooms() frequently merges
+               an entire floor plan into one connected region whenever
+               doorways are open (true for both hand-drawn sketches and
+               clean CAD-style plans), so it can't reliably provide a
+               small, room-sized box. Callers should instead pass a
+               bounding box built around the sensor's own local
+               neighborhood (see classify_local_area's window sizing).
         crop_box: (row_offset, col_offset, full_grid_h, full_grid_w) as
                    returned by image_loader.crop_to_content()
         grid_shape: (height, width) of the (cropped) grid actually used
-        confidence_threshold: minimum average OCR confidence (0-100) to
-                                accept the reading
+        confidence_threshold: minimum per-word OCR confidence (0-100) for
+                                a word to be kept. Words below this are
+                                dropped individually rather than included
+                                in an average — see implementation note
+                                above about why per-word filtering is
+                                more robust than averaging here.
 
     Returns:
-        A cleaned, lowercase keyword string if a confident reading was
-        made (e.g. "kitchen", "bath"), otherwise None.
+        A cleaned, lowercase text string if a reading was made with
+        sufficient confidence, otherwise None. The caller
+        (keyword_to_sensor_type) is responsible for fuzzy-matching this
+        against known room keywords, since OCR text from floor plans is
+        frequently imperfect even when broadly readable.
     """
     try:
         import pytesseract
@@ -298,18 +350,16 @@ def try_ocr_label(image, room: dict, crop_box: tuple, grid_shape: tuple, confide
 
     try:
         img_w, img_h = image.size
-        grid_h, grid_w = grid_shape
         row_offset, col_offset, full_h, full_w = crop_box
         scale_x = img_w / full_w
         scale_y = img_h / full_h
 
-        r0, c0, r1, c1 = room["bbox"]
+        r0, c0, r1, c1 = bbox
         px0 = int((c0 + col_offset) * scale_x)
         py0 = int((r0 + row_offset) * scale_y)
         px1 = int((c1 + col_offset + 1) * scale_x)
         py1 = int((r1 + row_offset + 1) * scale_y)
 
-        # Pad slightly so text right at room edges isn't clipped
         pad = 5
         px0, py0 = max(0, px0 - pad), max(0, py0 - pad)
         px1, py1 = min(img_w, px1 + pad), min(img_h, py1 + pad)
@@ -318,22 +368,34 @@ def try_ocr_label(image, room: dict, crop_box: tuple, grid_shape: tuple, confide
             return None
 
         crop = image.crop((px0, py0, px1, py1))
+
+        # Upscale: small floor-plan labels are often only a handful of
+        # pixels tall in the original image, far below what OCR engines
+        # are tuned for. 3x scaling consistently improved recognition.
+        crop = crop.resize((crop.width * 3, crop.height * 3), Image.LANCZOS)
+        crop = crop.convert("L")  # grayscale — tested as more reliable
+        # than color-channel isolation for thin text over a light grid background
+
         data = pytesseract.image_to_data(crop, output_type=pytesseract.Output.DICT)
 
-        words = []
-        confs = []
-        for text, conf in zip(data["text"], data["conf"]):
-            text = text.strip()
-            if text and conf != "-1":
-                words.append(text.lower())
-                confs.append(int(conf))
+        # Per-word confidence filtering instead of averaging all words:
+        # OCR on a floor plan crop frequently picks up a few low-confidence
+        # noise "words" from nearby wall lines or grid intersections
+        # alongside a genuinely confident room-label reading. Averaging
+        # confidences across all detected words lets that noise drag the
+        # average below threshold even when the actual label was read
+        # correctly with high confidence — keeping only words that
+        # individually clear the threshold avoids that failure mode.
+        confident_words = [
+            text.strip().lower()
+            for text, conf in zip(data["text"], data["conf"])
+            if text.strip() and conf != "-1" and int(conf) >= confidence_threshold
+        ]
 
-        if not words or not confs:
-            return None
-        if (sum(confs) / len(confs)) < confidence_threshold:
+        if not confident_words:
             return None
 
-        return " ".join(words)
+        return " ".join(confident_words)
     except Exception:
         return None
 
@@ -343,27 +405,72 @@ ROOM_KEYWORD_MAP = {
     "bath": "Humidity Sensor",
     "toilet": "Humidity Sensor",
     "wc": "Humidity Sensor",
+    "shower": "Humidity Sensor",
     "closet": "General Sensor",
     "porch": "Door/Entry Sensor",
     "entry": "Door/Entry Sensor",
+    "entrance": "Door/Entry Sensor",
     "garage": "Door/Entry Sensor",
+    "staircase": "Door/Entry Sensor",
+    "stairs": "Door/Entry Sensor",
     "bedroom": "Temperature Sensor",
     "den": "Temperature Sensor",
+    "office": "Temperature Sensor",
     "living": "Motion Camera",
+    "majlis": "Motion Camera",
+    "lounge": "Motion Camera",
     "family": "Motion Camera",
     "dining": "Motion Camera",
     "pantry": "General Sensor",
 }
 
 
-def keyword_to_sensor_type(ocr_text: str) -> str:
+def keyword_to_sensor_type(ocr_text: str, fuzzy_threshold: float = 0.68) -> str:
     """
-    Map a (best-effort) OCR-read label to a sensor type using a small
-    keyword lookup table. Returns None if no keyword matches.
+    Map a (best-effort) OCR-read label to a sensor type using fuzzy
+    matching against a room-keyword lookup table.
+
+    Why fuzzy matching instead of exact substring matching: even on
+    cleanly printed floor plans, OCR on small architectural labels is
+    rarely perfect — e.g. "Kitchen" may be read as "Ketehen", "Toilet"
+    as "Toret", or "Entrance" as "Scrance". An exact substring check
+    (`"kitchen" in ocr_text`) would reject all of these. Comparing each
+    word in the OCR text against each known keyword using a
+    similarity-ratio match (difflib.SequenceMatcher) tolerates this kind
+    of partial misreading while still avoiding false positives between
+    unrelated words.
+
+    Args:
+        ocr_text: text returned by try_ocr_label() (already lowercased)
+        fuzzy_threshold: minimum similarity ratio (0-1) to accept a match.
+                          Calibrated against real OCR misreadings observed
+                          on architectural floor plan labels (e.g.
+                          "ketehen"/"kitchen" ≈ 0.71, "toret"/"toilet" ≈
+                          0.73) — 0.68 catches these while the minimum
+                          word-length guard below still filters out
+                          coincidental short-word matches.
+
+    Returns:
+        Matched sensor_type name, or None if no keyword matches closely enough.
     """
     if not ocr_text:
         return None
-    for keyword, sensor_type in ROOM_KEYWORD_MAP.items():
-        if keyword in ocr_text:
-            return sensor_type
+
+    import difflib
+
+    words = ocr_text.split()
+    best_match = None
+    best_ratio = 0.0
+
+    for word in words:
+        if len(word) < 4:
+            continue  # too short to fuzzy-match reliably at this threshold
+        for keyword, sensor_type in ROOM_KEYWORD_MAP.items():
+            ratio = difflib.SequenceMatcher(None, word, keyword).ratio()
+            if ratio > best_ratio:
+                best_ratio = ratio
+                best_match = sensor_type
+
+    if best_ratio >= fuzzy_threshold:
+        return best_match
     return None

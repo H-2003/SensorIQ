@@ -16,6 +16,7 @@ import evaluator as ev
 import visualizer as viz
 import image_loader as iml
 import room_detector as rd
+import genetic_optimizer as ga
 import theme
 from PIL import Image
 
@@ -228,13 +229,21 @@ if layout_type == "Upload Floor Plan Image":
     st.sidebar.markdown("**Upload a simple floor plan** (dark walls on a light background).")
     uploaded_image = st.sidebar.file_uploader("Floor Plan Image", type=["png", "jpg", "jpeg"])
     threshold = st.sidebar.slider(
-        "Wall Detection Threshold", min_value=10, max_value=240, value=210,
+        "Wall Detection Threshold", min_value=10, max_value=240, value=140,
         help="Pixels darker than this value are treated as walls/obstacles. "
-             "Raise this if thin sketch lines are not being detected."
+             "After Generate Environment, check the map below: if walls are "
+             "missing, raise this value; if too much area is marked as wall "
+             "(colored text/labels included), lower it."
     )
 
 st.sidebar.markdown("### Sensor Settings")
-num_sensors = st.sidebar.slider("Number of Sensors", min_value=1, max_value=30, value=8)
+num_sensors = st.sidebar.slider(
+    "Number of Sensors", min_value=1, max_value=30, value=8,
+    help="The optimizer maximizes total coverage, so with very few "
+         "sensors it may skip small rooms (bathrooms, closets) in favor "
+         "of larger open areas. Increase this if small rooms are left "
+         "uncovered in the results."
+)
 sensor_radius = st.sidebar.slider("Sensor Coverage Radius", min_value=1, max_value=10, value=3)
 
 smart_typing = False
@@ -245,6 +254,18 @@ if layout_type == "Upload Floor Plan Image":
              "sensor type (camera, smoke, humidity, etc.) to each placement, "
              "color-coded on the map and listed in the dashboard."
     )
+
+algorithm_choice = st.sidebar.radio(
+    "Optimization Algorithm",
+    ["Greedy (fast, recommended)", "Genetic Algorithm (advanced)"],
+    help="Greedy builds the solution step-by-step, always taking the "
+         "best next position — fast and a strong baseline. The Genetic "
+         "Algorithm evolves a population of candidate solutions over "
+         "many generations; it starts from the greedy solution and "
+         "tries to refine it further, so it's never worse, but for this "
+         "type of coverage problem it usually matches greedy rather "
+         "than clearly beating it. Included as an advanced comparison."
+)
 
 generate_clicked = st.sidebar.button("Generate Environment", use_container_width=True)
 optimize_clicked = st.sidebar.button("Optimize Sensor Placement", use_container_width=True)
@@ -300,10 +321,18 @@ if optimize_clicked:
     if st.session_state.grid is None:
         st.warning("Please generate an environment first.")
     else:
-        with st.spinner("Running Greedy Optimization..."):
-            sensors = opt.greedy_sensor_placement(
-                st.session_state.grid, num_sensors=num_sensors, radius=sensor_radius
-            )
+        use_ga = algorithm_choice.startswith("Genetic")
+        spinner_text = "Running Genetic Algorithm Optimization..." if use_ga else "Running Greedy Optimization..."
+        with st.spinner(spinner_text):
+            if use_ga:
+                sensors = ga.genetic_sensor_placement(
+                    st.session_state.grid, num_sensors=num_sensors, radius=sensor_radius,
+                    seed_with_greedy=True
+                )
+            else:
+                sensors = opt.greedy_sensor_placement(
+                    st.session_state.grid, num_sensors=num_sensors, radius=sensor_radius
+                )
             if smart_typing and st.session_state.original_image is not None:
                 opt.assign_room_aware_sensor_types(
                     st.session_state.grid, sensors,

@@ -126,23 +126,33 @@ def greedy_until_target_coverage(grid: np.ndarray, radius: float, target_percent
 def assign_room_aware_sensor_types(grid: np.ndarray, sensors: list, image=None, crop_box: tuple = None,
                                     use_ocr: bool = True) -> None:
     """
-    Post-process a list of already-placed sensors: detect rooms in the
-    grid, figure out which room each sensor physically falls inside, and
-    assign that sensor a sensor_type/color/room_label accordingly.
+    Post-process a list of already-placed sensors: assign each one a
+    sensor_type/color/room_label based on its local surroundings.
 
     Modifies the sensors in place (sets .sensor_type, .color, .room_label).
 
-    Classification priority for each sensor's room:
-        1. OCR-read text label (if use_ocr=True, an original image is
-           provided, and OCR confidently reads a known keyword)
+    Classification priority for each sensor:
+        1. OCR-read text label (if use_ocr=True and an original image is
+           provided): a small bounding box is built directly around the
+           sensor's own position (NOT from room_detector.detect_rooms(),
+           which is unreliable for this — see note below) and OCR is
+           attempted on that crop of the original image. If a known room
+           keyword is confidently fuzzy-matched, it overrides the
+           geometric guess.
         2. LOCAL-WINDOW geometric heuristic (classify_local_area) - looks
            only at the immediate neighborhood around the sensor itself.
            This is the primary fallback because hand-drawn floor plans
            often have open doorways that merge many rooms into one giant
            connected blob; classifying by that blob's total size would
            mislabel almost everything as "Motion Camera".
-        3. Global room-bounding-box heuristic (classify_room) - only used
-           as a last-resort tiebreaker label for the room_label text.
+
+    Why OCR uses a sensor-centered box instead of detect_rooms(): on
+    floor plans with open doorways (true of both hand-drawn sketches and
+    clean CAD-style plans), detect_rooms() frequently reports the entire
+    floor as ONE connected region, which would make every sensor's "room"
+    crop the same oversized image full of unrelated text. A small box
+    centered on the sensor's own position reliably captures just the
+    nearby label instead.
 
     Args:
         grid: 2D numpy array (the grid actually used for placement)
@@ -155,33 +165,30 @@ def assign_room_aware_sensor_types(grid: np.ndarray, sensors: list, image=None, 
     """
     import room_detector as rd
 
-    rooms = rd.detect_rooms(grid, seal_gaps=2)
-
-    # Build a lookup: grid cell (row, col) -> room index, for the room_label text only
-    cell_to_room = {}
-    for idx, room in enumerate(rooms):
-        for r, c in room["cells"]:
-            cell_to_room[(int(r), int(c))] = idx
+    height, width = grid.shape
+    # Same window sizing philosophy as classify_local_area, so the OCR
+    # crop covers roughly the same local area being geometrically classified.
+    ocr_window = max(6, round(min(height, width) * 0.18))
 
     for sensor in sensors:
         sensor_type = None
 
-        room_idx = cell_to_room.get((sensor.row, sensor.col))
-        room = rooms[room_idx] if room_idx is not None else None
-
-        if use_ocr and image is not None and crop_box is not None and room is not None:
-            ocr_text = rd.try_ocr_label(image, room, crop_box, grid.shape)
+        if use_ocr and image is not None and crop_box is not None:
+            local_bbox = (
+                max(0, sensor.row - ocr_window), max(0, sensor.col - ocr_window),
+                min(height - 1, sensor.row + ocr_window), min(width - 1, sensor.col + ocr_window),
+            )
+            ocr_text = rd.try_ocr_label(image, local_bbox, crop_box, grid.shape)
             sensor_type = rd.keyword_to_sensor_type(ocr_text)
 
         if sensor_type is None:
             # Primary fallback: classify based on the sensor's immediate
-            # local surroundings, not the (possibly huge, door-merged) room blob.
+            # local surroundings, not a (possibly huge, door-merged) room blob.
             sensor_type = rd.classify_local_area(grid, sensor.row, sensor.col)
 
         sensor.sensor_type = sensor_type
         sensor.color = rd.SENSOR_TYPES.get(sensor_type, "#7f7f7f")
+        sensor.room_label = f"Near ({sensor.row},{sensor.col})"
 
-        if room is not None:
-            sensor.room_label = f"Area ~{room['width']}x{room['height']} near ({sensor.row},{sensor.col})"
-        else:
-            sensor.room_label = f"Near ({sensor.row},{sensor.col})"
+
+
